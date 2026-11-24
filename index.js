@@ -7,6 +7,29 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+// Open-Meteo accepts the commercial key in the query string. It can also be
+// echoed back in a response header, error page, or Node error message.
+const apiKey = (process.env.METEO_API_KEY || "").trim();
+const keyVariants = apiKey ? new Set([
+	new URLSearchParams([["apikey", apiKey]]).toString().slice("apikey=".length),
+	encodeURIComponent(apiKey),
+	JSON.stringify(apiKey).slice(1, -1),
+	apiKey
+]) : [];
+
+function redact(text) {
+	for (const key of keyVariants) text = text.replaceAll(key, "[REDACTED]");
+	return text;
+}
+
+// Prefix every line, including multiline response bodies. Only the final
+// unprefixed JSON record should be interpreted as a xyOps control message.
+function log(message) {
+	for (const line of redact(message).split(/\r\n|[\r\n]/)) {
+		console.log(`[weather] ${line}`);
+	}
+}
+
 // Default daily fields pulled from Open-Meteo.
 const DEFAULT_DAILY = [
 	"temperature_2m_max",
@@ -69,6 +92,8 @@ function writeExit(payload) {
 
 // Emit an error response and exit.
 function fail(code, description) {
+	description = redact(description);
+	log(`Error (${code}): ${description}`);
 	return writeExit({ xy: 1, code, description });
 }
 
@@ -77,12 +102,12 @@ async function readJob() {
 	const chunks = [];
 	for await (const chunk of process.stdin) chunks.push(chunk);
 	const raw = chunks.join("").trim();
-	if (!raw) return fail("input", "No JSON input received on STDIN.");
+	if (!raw) throw new Error("No JSON input received on STDIN.");
 	try {
 		return JSON.parse(raw);
 	}
 	catch (err) {
-		return fail("input", `Failed to parse JSON input: ${err.message}`);
+		throw new Error(`Failed to parse JSON input: ${err.message}`);
 	}
 }
 
@@ -391,7 +416,7 @@ function getPostalCachePath(postalCode) {
 }
 
 // Resolve coordinates from a postal code via Open-Meteo geocoding (cached).
-async function resolvePostalCode(postalCode, timeoutMs, apiKey) {
+async function resolvePostalCode(postalCode, timeoutMs) {
 	if (!postalCode) return null;
 	const cachePath = getPostalCachePath(postalCode);
 
@@ -401,6 +426,7 @@ async function resolvePostalCode(postalCode, timeoutMs, apiKey) {
 		const hasCoords = cached && Number.isFinite(cached.latitude) && Number.isFinite(cached.longitude);
 		const hasDetails = cached && (cached.name || cached.admin1 || cached.admin2 || cached.admin3 || cached.admin4);
 		if (hasCoords && hasDetails) {
+			log(`Geocoding cache hit for ${postalCode}: ${cached.name || postalCode} (${cached.latitude}, ${cached.longitude})`);
 			return cached;
 		}
 	}
@@ -416,7 +442,7 @@ async function resolvePostalCode(postalCode, timeoutMs, apiKey) {
 	if (apiKey) geoQuery.set("apikey", apiKey);
 
 	const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?${geoQuery.toString()}`;
-	const geoData = await fetchJson(geoUrl, timeoutMs);
+	const geoData = await fetchJson("Geocoding", geoUrl, timeoutMs);
 	if (!geoData || !Array.isArray(geoData.results) || !geoData.results.length) {
 		return null;
 	}
@@ -477,16 +503,64 @@ function buildAirQualityCurrent(airQualityData) {
 	return current;
 }
 
-// Fetch JSON from the given URL with a timeout.
-async function fetchJson(apiUrl, timeoutMs) {
+// Native fetch wraps DNS, TLS and socket errors in a generic TypeError.
+// A connection attempt can also carry one error per resolved address.
+function describeError(err) {
+	const message = err.message || err.name || String(err);
+	const details = [err.code ? `[${err.code}] ${message}` : message];
+	if (err.cause) details.push(describeError(err.cause));
+	if (Array.isArray(err.errors)) details.push(...err.errors.map(describeError));
+	return details.join(" | ");
+}
+
+// Trace all three Open-Meteo services the same way. Keep the timeout in
+// effect until the response body has finished downloading.
+async function fetchJson(label, apiUrl, timeoutMs) {
+	const endpoint = new URL(apiUrl);
+	const started = Date.now();
 	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(new Error("Request timed out")), timeoutMs);
+	const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs} ms`)), timeoutMs);
+	let status = "No HTTP response received";
+	
 	try {
+		log(`${label} GET ${apiUrl} (timeout ${timeoutMs} ms)`);
 		const response = await fetch(apiUrl, { signal: controller.signal });
-		if (!response.ok) {
-			throw new Error(`HTTP ${response.status}`);
+		status = `HTTP ${response.status} ${response.statusText}`.trimEnd();
+		log(`${label} response: ${status} after ${Date.now() - started} ms`);
+		if (response.redirected) log(`Final URL: ${response.url}`);
+		
+		for (const [name, value] of response.headers) {
+			const sensitive = /^(?:set-cookie|cookie|authorization|proxy-authorization|x-api-key)$/i.test(name);
+			log(`  ${name}: ${sensitive ? "[REDACTED]" : value}`);
 		}
-		return await response.json();
+		
+		const body = await response.text();
+		log(`${label} response body (${Buffer.byteLength(body)} bytes decoded, ${Date.now() - started} ms total):\n${body}`);
+		
+		// Prefer Open-Meteo's reason, but also handle plain text, HTML and
+		// empty error pages. The job log keeps the full response body.
+		let data;
+		try {
+			data = JSON.parse(body);
+		}
+		catch (err) {
+			if (response.ok) throw new Error(`Invalid JSON response: ${err.message}`);
+		}
+		
+		if (!response.ok || data?.error) {
+			const reason = redact(String(data?.reason || body.trim() || "Empty response body"));
+			const error = new Error(reason.length > 1024 ? reason.slice(0, 1024) + "… (see job log)" : reason);
+			if (response.ok) error.xyCode = "api";
+			throw error;
+		}
+		
+		return data;
+	}
+	catch (err) {
+		const detail = describeError(controller.signal.aborted ? controller.signal.reason : err);
+		const error = new Error(redact(`${label} GET ${endpoint.host}${endpoint.pathname}: ${status} after ${Date.now() - started} ms. ${detail}`));
+		error.xyCode = err.xyCode || "http";
+		throw error;
 	}
 	finally {
 		clearTimeout(timer);
@@ -495,10 +569,16 @@ async function fetchJson(apiUrl, timeoutMs) {
 
 // Main execution flow: parse job, fetch API, build summaries, return data.
 (async () => {
-	const job = await readJob();
+	let job;
+	try {
+		job = await readJob();
+	}
+	catch (err) {
+		return fail("input", err.message);
+	}
+	
 	const params = job.params || {};
 	const timeoutMs = parseNumber(params.timeout_ms, 15000);
-	const apiKey = process.env.METEO_API_KEY ? String(process.env.METEO_API_KEY).trim() : "";
 
 	const postalCode = params.postal_code ? String(params.postal_code).trim() : "";
 	let latitude = parseNumber(params.latitude, NaN);
@@ -506,7 +586,7 @@ async function fetchJson(apiUrl, timeoutMs) {
 
 	let geoDetails = null;
 	if (postalCode) {
-		const geo = await resolvePostalCode(postalCode, timeoutMs, apiKey);
+		const geo = await resolvePostalCode(postalCode, timeoutMs);
 		if (!geo) {
 			return fail("params", "Failed to resolve postal code to coordinates.");
 		}
@@ -553,19 +633,7 @@ async function fetchJson(apiUrl, timeoutMs) {
 
 	const apiUrl = `https://api.open-meteo.com/v1/forecast?${query.toString()}`;
 
-	// Fetch Open-Meteo data via native fetch.
-	let data;
-	try {
-		data = await fetchJson(apiUrl, timeoutMs);
-	}
-	catch (err) {
-		const message = err && err.name === "AbortError" ? "Request timed out." : `Request failed: ${err.message || err}`;
-		return fail("http", message);
-	}
-
-	if (data && data.error) {
-		return fail("api", data.reason || "Open-Meteo returned an error.");
-	}
+	const data = await fetchJson("Forecast", apiUrl, timeoutMs);
 
 	// Fetch air quality data as a best-effort optional payload.
 	let airQualityData = null;
@@ -581,14 +649,11 @@ async function fetchJson(apiUrl, timeoutMs) {
 			if (apiKey) airQuery.set("apikey", apiKey);
 
 			const airUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${airQuery.toString()}`;
-			airQualityData = await fetchJson(airUrl, timeoutMs);
-			if (airQualityData && airQualityData.error) {
-				airQualityError = airQualityData.reason || "Open-Meteo returned an air quality error.";
-				airQualityData = null;
-			}
+			airQualityData = await fetchJson("Air quality", airUrl, timeoutMs);
 		}
 		catch (err) {
-			airQualityError = err && err.name === "AbortError" ? "Air quality request timed out." : `Air quality request failed: ${err.message || err}`;
+			airQualityError = err.message;
+			log(`Warning: ${airQualityError}`);
 		}
 	}
 
@@ -659,4 +724,4 @@ async function fetchJson(apiUrl, timeoutMs) {
 	};
 
 	writeExit({ xy: 1, code: 0, data: output });
-})();
+})().catch((err) => fail(err.xyCode || "plugin", err.message));

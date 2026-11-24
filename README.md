@@ -9,7 +9,7 @@ A simple weather plugin for the [xyOps Workflow Automation System](https://xyops
 
 ## Data Collection
 
-- This plugin does not collect or store user data.
+- The worker caches postal code lookups in its temporary directory. The xyOps job log includes the requested postal code or coordinates and the data Open-Meteo returns.
 - Open-Meteo may log requests per their own policies.
 
 ## Parameters
@@ -28,9 +28,11 @@ Either `postal_code` or `latitude`/`longitude` is required.
 - `forecast_hours`: Number of hourly entries to return (defaults to 24).
 - `timeout_ms`: Request timeout in milliseconds.
 
-Postal code lookups are cached in the OS temp directory to avoid repeated geocoding calls.
-
 ## Output
+
+Open the job log to see each geocoding, forecast, and air quality request. The plugin writes the GET URL and timeout to stdout before connecting. When a response arrives, it logs the HTTP status and message, response headers, full response body, and elapsed time. It masks the configured API key and sensitive header values.
+
+If a request fails, the log and job description include the HTTP status and Open-Meteo's reason when available. If the connection fails before an HTTP response arrives, they include the underlying network error reported by Node.js. An optional air quality failure appears as a warning in the log and in `data.air_quality.error`, so the job can still return the forecast.
 
 The plugin returns:
 
