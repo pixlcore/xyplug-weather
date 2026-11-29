@@ -112,7 +112,7 @@
 						"id": "air_quality",
 						"title": "Include Air Quality",
 						"type": "checkbox",
-						"caption": "Include current air quality data from Open-Meteo.",
+						"caption": "Include current and hourly air quality data, with European and U.S. AQI.",
 						"locked": false,
 						"value": true
 					}

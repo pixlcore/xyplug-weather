@@ -38,8 +38,13 @@ const DEFAULT_DAILY = [
 	"showers_sum",
 	"snowfall_sum",
 	"precipitation_hours",
+	"precipitation_probability_max",
+	"sunrise",
+	"sunset",
+	"uv_index_max",
 	"weathercode",
 	"windspeed_10m_max",
+	"wind_gusts_10m_max",
 	"winddirection_10m_dominant",
 	"shortwave_radiation_sum"
 ];
@@ -49,9 +54,34 @@ const DEFAULT_HOURLY = [
 	"temperature_2m",
 	"relativehumidity_2m",
 	"precipitation",
+	"precipitation_probability",
+	"uv_index",
+	"cloud_cover",
+	"visibility",
+	"dew_point_2m",
+	"pressure_msl",
 	"weathercode",
 	"windspeed_10m",
+	"wind_gusts_10m",
 	"winddirection_10m"
+];
+
+// The legacy current_weather block cannot include gusts. Request explicit
+// current variables instead, then retain the plugin's existing output names.
+const DEFAULT_CURRENT = [
+	"temperature_2m",
+	"wind_speed_10m",
+	"wind_direction_10m",
+	"wind_gusts_10m",
+	"is_day",
+	"weather_code",
+	"relative_humidity_2m",
+	"precipitation_probability",
+	"uv_index",
+	"cloud_cover",
+	"visibility",
+	"dew_point_2m",
+	"pressure_msl"
 ];
 
 // Default air quality fields pulled from Open-Meteo.
@@ -64,7 +94,8 @@ const DEFAULT_AIR_QUALITY_HOURLY = [
 	"ozone",
 	"uv_index",
 	"uv_index_clear_sky",
-	"european_aqi"
+	"european_aqi",
+	"us_aqi"
 ];
 
 // Unit mappings for nice output labels.
@@ -260,6 +291,38 @@ function pickUnit(candidate, fallback) {
 	return fallback;
 }
 
+// Keep the added weather details consistent across current and hourly summaries.
+// Open-Meteo returns numbers or null, so zero is valid but missing data is skipped.
+function appendWeatherDetails(line, values, units, params) {
+	const tempUnit = buildUnitLabel(params.temperature_unit || "fahrenheit", TEMP_UNITS);
+	const fields = [
+		["precipitation_probability", "Precip Chance", "%"],
+		["uv_index", "UV Index", ""],
+		["cloud_cover", "Cloud Cover", "%"],
+		["visibility", "Visibility", "m"],
+		["dew_point_2m", "Dew Point", tempUnit],
+		["pressure_msl", "Pressure", "hPa"]
+	];
+	
+	for (const [field, label, fallbackUnit] of fields) {
+		if (!Number.isFinite(values[field])) continue;
+		const unit = pickUnit(units[field], fallbackUnit);
+		
+		// Visibility can arrive in feet or meters. Show whole feet below 0.25 mi,
+		// otherwise miles with one decimal. Preserve the API's raw values and units.
+		if (field === "visibility" && (unit === "ft" || unit === "m")) {
+			const feet = unit === "ft" ? values[field] : values[field] / 0.3048;
+			const distance = feet < 1320 ? `${Math.round(feet)} ft` : `${(feet / 5280).toFixed(1)} mi`;
+			line += `, ${label} ${distance}`;
+			continue;
+		}
+		
+		line += `, ${label} ${values[field]}${unit ? (unit === "%" ? "%" : ` ${unit}`) : ""}`;
+	}
+	
+	return line;
+}
+
 // Build a summary line for current conditions.
 function buildCurrentSummary(data, params) {
 	if (!data || !data.current_weather) return null;
@@ -269,6 +332,7 @@ function buildCurrentSummary(data, params) {
 
 	const tempUnit = pickUnit(units.temperature, buildUnitLabel(params.temperature_unit, TEMP_UNITS));
 	const windUnit = pickUnit(units.windspeed, buildUnitLabel(params.windspeed_unit, WIND_UNITS));
+	const gustUnit = pickUnit(units.wind_gusts_10m, windUnit);
 
 	let line = summary.text;
 	if (current.temperature !== undefined) {
@@ -277,6 +341,12 @@ function buildCurrentSummary(data, params) {
 	if (current.windspeed !== undefined) {
 		line += `, Wind ${current.windspeed}${windUnit ? ` ${windUnit}` : ""}`;
 	}
+	// A zero gust is valid; omit unavailable model values rather than printing null.
+	if (current.wind_gusts_10m !== undefined && current.wind_gusts_10m !== null) {
+		line += `, Gusts ${current.wind_gusts_10m}${gustUnit ? ` ${gustUnit}` : ""}`;
+	}
+	
+	line = appendWeatherDetails(line, current, units, params);
 
 	return {
 		...summary,
@@ -284,10 +354,15 @@ function buildCurrentSummary(data, params) {
 	};
 }
 
-// Extract the current humidity from the hourly payload, if available.
+// Prefer the current reading, while retaining the hourly fallback for older payloads.
 function getCurrentHumidity(data) {
+	if (data && data.current_weather && Number.isFinite(data.current_weather.relative_humidity_2m)) {
+		return data.current_weather.relative_humidity_2m;
+	}
+	
 	if (!data || !data.hourly || !Array.isArray(data.hourly.relativehumidity_2m)) return undefined;
-	return data.hourly.relativehumidity_2m[0];
+	const humidity = data.hourly.relativehumidity_2m[0];
+	return Number.isFinite(humidity) ? humidity : undefined;
 }
 
 // Build per-day summary lines for the daily forecast.
@@ -300,6 +375,7 @@ function buildDailySummaries(data, params) {
 	const tempUnit = pickUnit(units.temperature_2m_max, buildUnitLabel(params.temperature_unit, TEMP_UNITS));
 	const precipUnit = pickUnit(units.rain_sum, buildUnitLabel(params.precipitation_unit, PRECIP_UNITS));
 	const windUnit = pickUnit(units.windspeed_10m_max, buildUnitLabel(params.windspeed_unit, WIND_UNITS));
+	const gustUnit = pickUnit(units.wind_gusts_10m_max, windUnit);
 
 	const summaries = [];
 	for (let idx = 0; idx < daily.time.length; idx++) {
@@ -334,6 +410,27 @@ function buildDailySummaries(data, params) {
 		if (daily.windspeed_10m_max && daily.windspeed_10m_max[idx] !== undefined) {
 			line += `, Wind ${daily.windspeed_10m_max[idx]}${windUnit ? ` ${windUnit}` : ""}`;
 		}
+		// Daily gusts are the maximum over the day, in the selected wind units.
+		if (daily.wind_gusts_10m_max && daily.wind_gusts_10m_max[idx] !== undefined && daily.wind_gusts_10m_max[idx] !== null) {
+			line += `, Max Gusts ${daily.wind_gusts_10m_max[idx]}${gustUnit ? ` ${gustUnit}` : ""}`;
+		}
+		
+		// Daily probability and UV describe the maximum forecast for that day.
+		if (daily.precipitation_probability_max && Number.isFinite(daily.precipitation_probability_max[idx])) {
+			line += `, Precip Chance ${daily.precipitation_probability_max[idx]}%`;
+		}
+		if (daily.uv_index_max && Number.isFinite(daily.uv_index_max[idx])) {
+			line += `, Max UV Index ${daily.uv_index_max[idx]}`;
+		}
+		
+		// API timestamps already use the requested timezone. Show their local clock
+		// portion directly, without applying the worker's timezone a second time.
+		for (const field of ["sunrise", "sunset"]) {
+			if (daily[field] && daily[field][idx]) {
+				const clock = String(daily[field][idx]).split("T")[1];
+				if (clock) line += `, ${ucFirst(field)} ${clock}`;
+			}
+		}
 
 		summaries.push({
 			date: dateStr,
@@ -357,6 +454,7 @@ function buildHourlySummaries(data, params, limit) {
 	const tempUnit = pickUnit(units.temperature_2m, buildUnitLabel(params.temperature_unit, TEMP_UNITS));
 	const precipUnit = pickUnit(units.precipitation, buildUnitLabel(params.precipitation_unit, PRECIP_UNITS));
 	const windUnit = pickUnit(units.windspeed_10m, buildUnitLabel(params.windspeed_unit, WIND_UNITS));
+	const gustUnit = pickUnit(units.wind_gusts_10m, windUnit);
 
 	const summaries = [];
 	const maxItems = Number.isFinite(limit) ? Math.max(0, Math.min(hourly.time.length, limit)) : hourly.time.length;
@@ -381,9 +479,20 @@ function buildHourlySummaries(data, params, limit) {
 		if (hourly.windspeed_10m && hourly.windspeed_10m[idx] !== undefined) {
 			line += `, Wind ${hourly.windspeed_10m[idx]}${windUnit ? ` ${windUnit}` : ""}`;
 		}
+		// Hourly gusts represent the maximum over the preceding hour.
+		if (hourly.wind_gusts_10m && hourly.wind_gusts_10m[idx] !== undefined && hourly.wind_gusts_10m[idx] !== null) {
+			line += `, Gusts ${hourly.wind_gusts_10m[idx]}${gustUnit ? ` ${gustUnit}` : ""}`;
+		}
 		if (hourly.relativehumidity_2m && hourly.relativehumidity_2m[idx] !== undefined) {
 			line += `, Humidity ${hourly.relativehumidity_2m[idx]}%`;
 		}
+		
+		// Pull this hour's additional values from the column-oriented API payload.
+		const details = {};
+		for (const field of ["precipitation_probability", "uv_index", "cloud_cover", "visibility", "dew_point_2m", "pressure_msl"]) {
+			if (Array.isArray(hourly[field])) details[field] = hourly[field][idx];
+		}
+		line = appendWeatherDetails(line, details, units, params);
 
 		summaries.push({
 			time: dateStr,
@@ -481,6 +590,17 @@ function classifyEuropeanAqi(value) {
 	return "Extremely Poor";
 }
 
+// U.S. AQI uses a different scale; keep its labels separate from European AQI.
+function classifyUsAqi(value) {
+	if (!Number.isFinite(value)) return null;
+	if (value <= 50) return "Good";
+	if (value <= 100) return "Moderate";
+	if (value <= 150) return "Unhealthy for Sensitive Groups";
+	if (value <= 200) return "Unhealthy";
+	if (value <= 300) return "Very Unhealthy";
+	return "Hazardous";
+}
+
 // Extract the first hourly air quality entry as "current".
 function buildAirQualityCurrent(airQualityData) {
 	if (!airQualityData || !airQualityData.hourly || !Array.isArray(airQualityData.hourly.time)) return null;
@@ -495,10 +615,15 @@ function buildAirQualityCurrent(airQualityData) {
 		}
 	});
 
-	if (current.european_aqi !== undefined) {
-		const label = classifyEuropeanAqi(Number(current.european_aqi));
-		if (label) current.aqi_label = label;
+	// Preserve aqi_label as the European label for existing workflows. In
+	// particular, null must not be coerced to zero and incorrectly labeled Good.
+	const europeanLabel = classifyEuropeanAqi(current.european_aqi);
+	if (europeanLabel) {
+		current.aqi_label = europeanLabel;
+		current.european_aqi_label = europeanLabel;
 	}
+	const usLabel = classifyUsAqi(current.us_aqi);
+	if (usLabel) current.us_aqi_label = usLabel;
 
 	return current;
 }
@@ -602,7 +727,6 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 	// Allow spaces in the UI, but strip them out for the API.
 	const dailyList = normalizeList(params.daily, DEFAULT_DAILY);
 	const hourlyList = normalizeList(params.hourly, DEFAULT_HOURLY);
-	const currentWeather = true;
 
 	if (!dailyList.length && !hourlyList.length) {
 		return fail("params", "No data blocks selected. Add daily and/or hourly fields.");
@@ -622,7 +746,7 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 	query.set("longitude", String(longitude));
 	if (dailyList.length) query.set("daily", dailyList.join(","));
 	if (hourlyList.length) query.set("hourly", hourlyList.join(","));
-	query.set("current_weather", "true");
+	query.set("current", DEFAULT_CURRENT.join(","));
 	if (temperatureUnit) query.set("temperature_unit", temperatureUnit);
 	if (windspeedUnit) query.set("windspeed_unit", windspeedUnit);
 	if (precipitationUnit) query.set("precipitation_unit", precipitationUnit);
@@ -634,6 +758,35 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 	const apiUrl = `https://api.open-meteo.com/v1/forecast?${query.toString()}`;
 
 	const data = await fetchJson("Forecast", apiUrl, timeoutMs);
+	
+	// Normalize both values and units to the original current weather schema so
+	// existing workflows can keep using current.temperature, current.windspeed,
+	// current.winddirection and current.weathercode. New details retain API names.
+	const currentFields = {
+		time: "time",
+		interval: "interval",
+		temperature: "temperature_2m",
+		windspeed: "wind_speed_10m",
+		winddirection: "wind_direction_10m",
+		wind_gusts_10m: "wind_gusts_10m",
+		is_day: "is_day",
+		weathercode: "weather_code",
+		relative_humidity_2m: "relative_humidity_2m",
+		precipitation_probability: "precipitation_probability",
+		uv_index: "uv_index",
+		cloud_cover: "cloud_cover",
+		visibility: "visibility",
+		dew_point_2m: "dew_point_2m",
+		pressure_msl: "pressure_msl"
+	};
+	if (data.current) {
+		data.current_weather = {};
+		data.current_weather_units = {};
+		for (const [outputName, apiName] of Object.entries(currentFields)) {
+			data.current_weather[outputName] = data.current[apiName];
+			if (data.current_units) data.current_weather_units[outputName] = data.current_units[apiName];
+		}
+	}
 
 	// Fetch air quality data as a best-effort optional payload.
 	let airQualityData = null;
@@ -645,7 +798,10 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 			airQuery.set("longitude", String(longitude));
 			airQuery.set("hourly", DEFAULT_AIR_QUALITY_HOURLY.join(","));
 			airQuery.set("timezone", timezone || "auto");
-			airQuery.set("forecast_hours", "1");
+			// Return an air-quality forecast alongside the weather's hourly forecast.
+			// At least one hour is needed for the existing current snapshot, and
+			// the air-quality API supports a maximum seven-day forecast window.
+			airQuery.set("forecast_hours", String(Math.min(168, Math.max(1, forecastHours))));
 			if (apiKey) airQuery.set("apikey", apiKey);
 
 			const airUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?${airQuery.toString()}`;
@@ -665,12 +821,16 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 	const currentHumidity = getCurrentHumidity(data);
 
 	if (currentSummary && airQualityCurrent) {
-		if (airQualityCurrent.european_aqi !== undefined) {
+		if (Number.isFinite(airQualityCurrent.european_aqi)) {
 			const label = airQualityCurrent.aqi_label ? ` (${airQualityCurrent.aqi_label})` : "";
 			currentSummary.line += `, Air Quality AQI ${airQualityCurrent.european_aqi}${label}`;
 		}
-		else if (airQualityCurrent.pm2_5 !== undefined) {
+		else if (Number.isFinite(airQualityCurrent.pm2_5)) {
 			currentSummary.line += `, Air Quality PM2.5 ${airQualityCurrent.pm2_5}`;
+		}
+		if (Number.isFinite(airQualityCurrent.us_aqi)) {
+			const label = airQualityCurrent.us_aqi_label ? ` (${airQualityCurrent.us_aqi_label})` : "";
+			currentSummary.line += `, US AQI ${airQualityCurrent.us_aqi}${label}`;
 		}
 	}
 
@@ -714,6 +874,7 @@ async function fetchJson(label, apiUrl, timeoutMs) {
 		} : undefined,
 		air_quality: includeAirQuality ? (airQualityCurrent ? {
 			current: airQualityCurrent,
+			hourly: trimHourlyData(airQualityData.hourly, forecastHours),
 			units: airQualityData && airQualityData.hourly_units ? airQualityData.hourly_units : undefined
 		} : (airQualityError ? { error: airQualityError } : undefined)) : undefined,
 		units: {
